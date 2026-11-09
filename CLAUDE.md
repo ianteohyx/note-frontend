@@ -289,3 +289,13 @@ Set `VITE_API_BASE_URL` in `.env.local` for development (gitignored). `.dockerig
 - All API response shapes must have corresponding interfaces in `src/types/`.
 - No `as any` or `// @ts-ignore` without a documented reason.
 - Use discriminated unions for state that has multiple modes (e.g. loading / success / error).
+
+---
+
+## CI/CD (GitHub Actions)
+
+`.github/workflows/ci-cd.yml`:
+- **Pull request:** `npm ci`, `npm run lint`, `npm run build`.
+- **Push to `main`:** the same, then (job `deploy`, GitHub environment `production`) upload `dist/` to S3 under the `dist/` prefix (`index.html` last, `Cache-Control: no-cache`) and invalidate `/index.html` in CloudFront, waiting for the invalidation to finish.
+- **AWS access:** OIDC, no stored keys. Repo variables (Settings → Secrets and variables → Actions → Variables): `AWS_DEPLOY_ROLE_ARN`, `S3_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`.
+- The build uses the committed `.env.production` (relative `/api` URLs), so no environment values are needed in the workflow.
