@@ -17,7 +17,8 @@
 9. [Performance & UX](#performance--ux)
 10. [Error Handling](#error-handling)
 11. [Configuration & Environment](#configuration--environment)
-12. [Known Gaps & Trade-offs](#known-gaps--trade-offs)
+12. [CI/CD (GitHub Actions)](#cicd-github-actions)
+13. [Known Gaps & Trade-offs](#known-gaps--trade-offs)
 
 ---
 
@@ -408,6 +409,50 @@ A `/healthz` endpoint backs the image's `HEALTHCHECK`.
 - **Dev:** optional. `npm run dev` is the normal loop; `docker run -p 3000:8080 -e BACKEND_URL=http://host.docker.internal:8080 inote-frontend` runs the production image against the backend on the host
 - **Production:** the `web` service in the backend repo's `docker-compose.prod.yml`, as a pre-built image (no `build:`, no source on the server). It shares a compose network with `app`, so the default `BACKEND_URL=http://app:8080` needs no override. It waits for `app` to be healthy (`depends_on: condition: service_healthy`) and publishes port 80. TLS is expected to be terminated in front of it
 
+## CI/CD (GitHub Actions)
+
+### Pipeline
+
+```
+Pull request   ──► build            (npm ci → lint → build)
+Merge to main  ──► build ──► deploy (GitHub environment: production)
+                               ├─ assume an AWS role through OIDC (no stored keys)
+                               ├─ aws s3 sync dist/ → bucket (everything except index.html)
+                               ├─ upload index.html last, with Cache-Control: no-cache
+                               └─ invalidate /index.html in CloudFront and wait for it
+```
+
+Defined in `.github/workflows/ci-cd.yml`. A pull request only lints and builds and never touches AWS; the `deploy` job runs only for a push to `main` and only if `build` passed. The built `dist/` is uploaded as a workflow artifact by `build` and downloaded by `deploy`, so **what is deployed is exactly what was built and checked**, not a second build.
+
+### Why OIDC instead of AWS access keys
+
+GitHub issues each deploy job a short-lived signed token naming the repo and environment. AWS trusts GitHub as an identity provider and swaps the token for temporary credentials of a role, so no long-lived key is stored in GitHub. The role's trust policy accepts only `repo:<owner>/note-frontend:environment:production`, so another repo, or a job outside the `production` environment, cannot assume it. The role ARN, bucket name and distribution ID are repository **variables**, not secrets: none of them grants access on its own.
+
+### Least-privilege deploy role
+
+The frontend role is separate from the backend one. It can list the bucket, put and delete objects only under the `dist/` prefix, and create and read invalidations for the one CloudFront distribution. It has no access to ECS, ECR, RDS or IAM, so a compromised frontend pipeline cannot touch the backend.
+
+### Upload order and cache headers
+
+- Vite fingerprints every file in `assets/`, so those files never change under the same name. Uploading them first means a visitor never gets an `index.html` that points at files that are not there yet.
+- `index.html` is the only file that names the current assets, so it is uploaded last with `Cache-Control: no-cache`, and then invalidated in CloudFront.
+- `sync --delete` removes old files from the bucket, but only inside `dist/`, which is also all the role is allowed to delete.
+- **Why invalidate only `/index.html`:** everything else has a new name on every build. This keeps the invalidation to one path, instead of `/*`.
+
+### Why the build uses a committed `.env.production`
+
+`VITE_*` values are compiled into the public bundle, so nothing secret can be in them. The committed `.env.production` holds only a relative `/api` base URL. CloudFront routes `/api/*` to the ALB, so the same bundle works without a hard-coded backend address (see [Configuration & Environment](#configuration--environment)).
+
+### One deploy at a time
+
+The deploy job uses a `concurrency` group with `cancel-in-progress: false`: a second deploy waits for the first and a running upload is never cancelled halfway, which would leave the bucket half old, half new. Pull request runs are cancelled when a newer commit arrives.
+
+### What the pipeline does not do
+
+- It does not create or change infrastructure (S3, CloudFront, the SPA rewrite function, IAM). That is done in the AWS console.
+- No automated tests run yet; the gates are `eslint` and the type-checked build (`tsc -b` fails the build on type errors).
+- No rollback step. To roll back, re-run the workflow on an older commit, or revert on `main`. The S3 bucket has versioning on, so overwritten files can also be restored by hand.
+
 ---
 
 ## Known Gaps & Trade-offs
@@ -426,4 +471,4 @@ Honest limitations, in case they come up:
 | **No Content-Security-Policy header** | Nginx sets `nosniff`/`X-Frame-Options`/`Referrer-Policy`, but no CSP, the strongest browser-side XSS mitigation | Needs testing against Tiptap/ProseMirror's inline styles before turning on |
 | **TLS lives outside the container** | Nginx listens on plain HTTP. In prod the refresh cookie is `Secure`, so the app only works behind an HTTPS proxy/load balancer | Standard split (TLS at the edge), but it's a required piece of infra, not optional |
 | **Backend sees `http` behind a TLS proxy** | Spring doesn't read `X-Forwarded-Proto` (no `server.forward-headers-strategy`), so an `https://` Origin never matches and prod calls still go through the CORS check | Works today because prod sets `CORS_ALLOWED_ORIGINS` to the site's origin. Enabling forward headers on the backend would make them truly same-origin |
-| **No image registry / CI yet** | Images are built by hand; `docker-compose.prod.yml` falls back to local tags | Next step: GitHub Actions builds + pushes on merge to `main`, the server pulls |
+| **No image registry for the Docker path** | The production site is the S3 + CloudFront build, deployed by GitHub Actions. The Nginx Docker image is still built by hand and `docker-compose.prod.yml` falls back to local tags | Only matters if the container path is used again: the workflow would also need to build and push that image |
